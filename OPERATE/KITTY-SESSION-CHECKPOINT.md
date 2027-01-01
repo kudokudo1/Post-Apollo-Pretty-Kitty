@@ -94,3 +94,35 @@ despite replacing the startup fixture, rejects authenticated text,
 inventory and arbitrary action, checks file mode 0600, re-saves two
 restored native windows and verifies the private Zellij main session.
 No live user terminal state is examined.
+
+## Time Machine's exact Mark selection
+
+The same owner also supports opaque UUID-bound native artifacts:
+
+```sh
+pretty-kitty-checkpoint save --mark CHECKPOINT_UUID
+pretty-kitty-checkpoint select --mark CHECKPOINT_UUID
+```
+
+The first is for Time Machine's confirmed full SAVE/MARK after its desktop
+checkpoint has a verified committed UUID. The immutable private artifact
+lives under the Kitty owner's `marks/` directory; repeated IDs cannot
+overwrite it, and ordinary Power Save does not replace it. Time Machine
+receives status and its own UUID only, not terminal names or files.
+
+Selecting a valid Mark queues its exact validated session for the next
+normal managed launch; a running Kitty is never closed or overwritten.
+The owner consumes that selection only after a genuine managed shell
+starts, keeping the Mark itself. Selecting a newer desktop checkpoint
+without a Kitty Mark clears any older pending selection, not the saved
+artifacts. A later ordinary save can still become a different latest
+logout checkpoint without replacing the older Mark. Current design
+retains these explicit user-created records; no automatic deletion or
+remote replication.
+
+The native witness creates a two-tab Alpha/Beta Mark, rejects duplicate
+Mark save, creates a different one-tab latest desktop session, then
+selects the old Mark. Ordinary no-command managed launch reopens the
+exact Alpha/Beta artifact, checks it remains byte-identical, and consumes
+only the pending selector. This is not an immediate forced tab restore
+into a running Kitty instance.

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Opt-in Kitty 0.51.1 owner-side session checkpoint, never installs itself."""
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 LIMIT = 2_000_000
 CLASS = "post-apollo-pretty-kitty-checkpoint"
@@ -86,6 +88,64 @@ def validate(data):
         raise Refused("EMPTY SESSION")
     return launches
 
+def mark_id(raw):
+    try: value=str(uuid.UUID(raw))
+    except (ValueError,TypeError,AttributeError) as exc:
+        raise Refused("INVALID MARK ID") from exc
+    if raw!=value:raise Refused("INVALID MARK ID")
+    return value
+
+def mark_path(state,raw):
+    return state/"marks"/(mark_id(raw)+".kitty-session")
+
+def atomic_private(path,data,immutable=False):
+    fd,tmp=tempfile.mkstemp(prefix=".checkpoint-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            f.write(data);f.flush();os.fsync(f.fileno())
+        if immutable:
+            os.link(tmp,path,follow_symlinks=False)
+        else:
+            os.replace(tmp,path)
+        dfd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(dfd)
+        finally:os.close(dfd)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+def selection_lock(state):
+    fd=os.open(state/".selection.lock",os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    s=os.fstat(fd)
+    if s.st_uid!=os.geteuid() or s.st_mode&0o077 or not stat.S_ISREG(s.st_mode):
+        os.close(fd);raise Refused("UNSAFE SELECTION LOCK")
+    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    return fd
+
+def select_mark(args,state):
+    if not state.exists():
+        print("KITTY MARK NOT AVAILABLE")
+        return 10
+    own(state,stat.S_ISDIR)
+    artifact=mark_path(state,args.mark)
+    fd=selection_lock(state)
+    try:
+        if not artifact.exists() and not artifact.is_symlink():
+            # New explicit desktop Restore supersedes an older pending
+            # selection, but never deletes any immutable Mark artifact.
+            marker=state/"next-mark"
+            if marker.exists() or marker.is_symlink():
+                mark_id(read_private(marker,64).decode("ascii").strip())
+                marker.unlink()
+            print("KITTY MARK NOT AVAILABLE")
+            return 10
+        own(artifact.parent,stat.S_ISDIR)
+        validate(read_private(artifact))
+        atomic_private(state/"next-mark",(mark_id(args.mark)+"\n").encode("ascii"))
+    finally:
+        os.close(fd)
+    print("KITTY MARK SELECTED // "+mark_id(args.mark))
+    return 0
+
 def kitty_version(kitty):
     if not kitty.is_absolute() or not kitty.is_file():
         raise Refused("EXPLICIT KITTY BINARY REQUIRED")
@@ -103,8 +163,14 @@ def launch(args,runtime,state):
     if runtime.exists():raise Refused("MANAGED RUNTIME ALREADY EXISTS")
     private_dir(state)
     saved=state/"saved.kitty-session"
-    resume_data=None
-    if not args.fresh and (args.resume or saved.exists() or saved.is_symlink()):
+    resume_data=None;selected_mark=""
+    marker=state/"next-mark"
+    if not args.fresh and (marker.exists() or marker.is_symlink()):
+        selected_mark=mark_id(read_private(marker,64).decode("ascii").strip())
+        selected=mark_path(state,selected_mark)
+        own(selected.parent,stat.S_ISDIR)
+        resume_data=read_private(selected);validate(resume_data)
+    elif not args.fresh and (args.resume or saved.exists() or saved.is_symlink()):
         resume_data=read_private(saved);validate(resume_data)
     private_dir(runtime)
     secret=secrets.token_hex(32)
@@ -137,7 +203,8 @@ def launch(args,runtime,state):
         write_new(runtime/"resume.kitty-session",resume_data)
         cmd += ["--session",str(runtime/"resume.kitty-session")]
     env=dict(os.environ,PA_KITTY_CHECKPOINT_ACTION=target_action(runtime),
-             PA_KITTY_CHECKPOINT_RUNTIME=str(runtime),PA_KITTY_CHECKPOINT_SHELL=str(shell))
+             PA_KITTY_CHECKPOINT_RUNTIME=str(runtime),PA_KITTY_CHECKPOINT_SHELL=str(shell),
+             PA_KITTY_CHECKPOINT_STATE=str(state),PA_KITTY_CHECKPOINT_SELECTED_MARK=selected_mark)
     os.umask(0o077)
     os.execve(str(kitty),cmd,env)
 
@@ -147,6 +214,12 @@ def save(args,runtime,state):
     kitty_version(kitty)
     password=runtime/"password";read_private(password,128)
     endpoint=runtime/"kitty.sock";own(endpoint,stat.S_ISSOCK)
+    mark=mark_id(args.mark) if args.mark else ""
+    artifact=mark_path(state,mark) if mark else state/"saved.kitty-session"
+    if mark:
+        private_dir(artifact.parent)
+        if artifact.exists() or artifact.is_symlink():
+            raise Refused("IMMUTABLE MARK ALREADY EXISTS")
     pending=runtime/"pending.kitty-session"
     if pending.exists() or pending.is_symlink():
         raise Refused("PREVIOUS CHECKPOINT ATTEMPT UNRESOLVED")
@@ -160,18 +233,12 @@ def save(args,runtime,state):
     data=read_private(pending);count=validate(data)
     # Runtime and state can be separate filesystems. Publish a durable
     # private file in-state, then atomically replace the prior saved receipt.
-    fd,tmp=tempfile.mkstemp(prefix=".checkpoint-",dir=state)
-    try:
-        with os.fdopen(fd,"wb") as f:
-            f.write(data);f.flush();os.fsync(f.fileno())
-        os.replace(tmp,state/"saved.kitty-session")
-        dfd=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(dfd)
-        finally:os.close(dfd)
-    finally:
-        if os.path.exists(tmp):os.unlink(tmp)
+    atomic_private(artifact,data,immutable=bool(mark))
     pending.unlink()
-    print(f"KITTY CHECKPOINT SAVED // {count} WINDOWS")
+    if mark:
+        print("KITTY CHECKPOINT MARKED // "+mark)
+    else:
+        print(f"KITTY CHECKPOINT SAVED // {count} WINDOWS")
 
 def main():
     p=argparse.ArgumentParser()
@@ -183,11 +250,15 @@ def main():
     choice=launch_p.add_mutually_exclusive_group()
     choice.add_argument("--resume",action="store_true")
     choice.add_argument("--fresh",action="store_true")
-    sub.add_parser("save")
+    save_p=sub.add_parser("save")
+    save_p.add_argument("--mark")
+    select_p=sub.add_parser("select")
+    select_p.add_argument("--mark",required=True)
     args=p.parse_args()
     try:
         runtime,state=roots()
         if args.mode=="launch":launch(args,runtime,state)
+        elif args.mode=="select":return select_mark(args,state)
         else:save(args,runtime,state)
     except (Refused,OSError,ValueError,TypeError,KeyError,UnicodeError,subprocess.SubprocessError):
         # Never echo command metadata, path, password or process output.

@@ -59,6 +59,12 @@ for action in get-text ls; do
 done
 if "$k" @ --to "unix:$own/kitty.sock" --password-file "$own/password" --use-password always action 'new_tab' >"$w/deny-action.log" 2>&1; then exit 2; fi
 "$owner" save
+mark=31234567-89ab-4cde-8f01-23456789abcd
+"$owner" save --mark "$mark"
+marked="$XDG_STATE_HOME/post-apollo-pretty-kitty-checkpoint/marks/$mark.kitty-session"
+[[ $(stat -c %a "$marked") == 600 ]]
+mark_hash=$(sha256sum "$marked" | cut -d' ' -f1)
+if "$owner" save --mark "$mark"; then exit 3; fi
 saved="$XDG_STATE_HOME/post-apollo-pretty-kitty-checkpoint/saved.kitty-session"
 [[ $(stat -c %a "$saved") == 600 ]]
 [[ $(rg --count '^new_tab ' "$saved") == 2 ]]
@@ -66,15 +72,28 @@ saved="$XDG_STATE_HOME/post-apollo-pretty-kitty-checkpoint/saved.kitty-session"
 # a new login without touching the existing private Zellij server.
 kill -TERM "$kp";wait "$kp" || true;kp=""
 mv "$own" "$w/prior-owner"
-# Change the baseline startup fixture before normal no-command launch:
-# the previous two tabs must come from the owner checkpoint, not fixture.
-printf 'new_tab WRONG_STARTUP\nlaunch\n' > "$w/fixture.kitty-session"
+# A different actual native fresh layout becomes the latest ordinary
+# checkpoint. The marked Alpha/Beta layout must remain immutable.
+printf 'new_tab DIFFERENT_LATEST\nlaunch\n' > "$w/fixture.kitty-session"
+"$owner" launch --fresh --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij" >"$w/kitty-latest.log" 2>&1 & kp=$!
+for i in {1..80}; do [[ -S "$own/kitty.sock" && -s "$own/public-key" ]] && break; sleep .1; done
+sleep .8
+"$owner" save
+rg -q '^new_tab DIFFERENT_LATEST$' "$saved"
+[[ $(sha256sum "$marked" | cut -d' ' -f1) == "$mark_hash" ]]
+"$owner" select --mark "$mark"
+kill -TERM "$kp";wait "$kp" || true;kp=""
+mv "$own" "$w/latest-owner"
+# Ordinary no-command managed launch selects the marked artifact rather
+# than the different latest checkpoint or startup fixture.
 "$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij" >"$w/kitty-resume.log" 2>&1 & kp=$!
 for i in {1..80}; do [[ -S "$own/kitty.sock" && -s "$own/public-key" ]] && break; sleep .1; done
 sleep .8
 "$owner" save
 [[ $(rg --count '^new_tab ' "$saved") == 2 ]]
 rg -q '^new_tab Alpha$' "$saved"; rg -q '^new_tab Beta$' "$saved"
+[[ $(sha256sum "$marked" | cut -d' ' -f1) == "$mark_hash" ]]
+[[ ! -e "$XDG_STATE_HOME/post-apollo-pretty-kitty-checkpoint/next-mark" ]]
 "$z" list-sessions --no-formatting >"$w/zellij-sessions-resumed.txt"
 rg -q '^main' "$w/zellij-sessions-resumed.txt"
 echo "SCOPED KITTY SAVE/RESUME + ZELLIJ MAIN PASS"

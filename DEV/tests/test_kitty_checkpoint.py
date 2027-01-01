@@ -4,6 +4,8 @@ import importlib.util
 import os
 from pathlib import Path
 import unittest
+import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -42,4 +44,24 @@ class Contract(unittest.TestCase):
                      b"os_window_class foreign\n",b"launch 'kitty-unserialize-data=[1]'\n"):
             with self.assertRaises((checkpoint.Refused,ValueError)):
                 checkpoint.validate(prefix+line)
+    def test_immutable_mark_and_selection(self):
+        with tempfile.TemporaryDirectory() as t:
+            state=Path(t)
+            checkpoint.private_dir(state/"marks")
+            mark="31234567-89ab-4cde-8f01-23456789abcd"
+            other="41234567-89ab-4cde-8f01-23456789abcd"
+            data=(f"os_window_class {checkpoint.CLASS}\n"
+                  "new_tab Fixture\nlaunch 'kitty-unserialize-data={\"id\":1}'\n").encode()
+            artifact=checkpoint.mark_path(state,mark)
+            checkpoint.atomic_private(artifact,data,immutable=True)
+            with self.assertRaises(FileExistsError):
+                checkpoint.atomic_private(artifact,b"other",immutable=True)
+            self.assertEqual(artifact.read_bytes(),data)
+            self.assertEqual(checkpoint.select_mark(SimpleNamespace(mark=mark),state),0)
+            self.assertEqual((state/"next-mark").read_text().strip(),mark)
+            self.assertEqual(checkpoint.select_mark(SimpleNamespace(mark=other),state),10)
+            self.assertFalse((state/"next-mark").exists())
+            self.assertTrue(artifact.exists())
+            with self.assertRaises(checkpoint.Refused):checkpoint.mark_path(state,"../../unsafe")
+
 if __name__=="__main__":unittest.main()
