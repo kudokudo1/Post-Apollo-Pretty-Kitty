@@ -1,0 +1,80 @@
+#!/usr/bin/bash
+# Explicit opt-in: use supplied Kitty 0.51.1 and Zellij binaries only.
+# Run from the repository, in a disposable private headless compositor.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+if [[ ${1:-} != --inside ]]; then
+    [[ $# == 2 && "$1" == /* && "$2" == /* ]] || { echo "Usage: $0 /absolute/kitty /absolute/zellij"; exit 2; }
+    [[ -x "$1" && -x "$2" && $(basename "$2") == zellij ]]
+    work=$(mktemp -d /tmp/pa-kitty-native.XXXXXXXX)
+    echo "PRIVATE FIXTURE // $work"
+    env -i PATH=/usr/bin:/bin HOME="$work/home" USER="$USER" dbus-run-session -- "$0" --inside "$work" "$1" "$2"
+    exit
+fi
+w=$2
+k=$3
+z=$4
+[[ "$w" == /tmp/pa-kitty-native.* && -d "$w" && -O "$w" ]]
+owner="$root/bin/pretty-kitty-checkpoint"
+export HOME="$w/home" XDG_RUNTIME_DIR="$w/runtime" XDG_CONFIG_HOME="$w/config" XDG_CACHE_HOME="$w/cache" XDG_DATA_HOME="$w/data" XDG_STATE_HOME="$w/state"
+export KITTY_CONFIG_DIRECTORY="$w/config/kitty" KITTY_CACHE_DIRECTORY="$w/cache/kitty" ZELLIJ_SOCKET_DIR="$w/zellij-socket"
+export PATH="$(dirname "$z"):/usr/bin:/bin" SHELL=/usr/bin/bash
+export XDG_CURRENT_DESKTOP=sway WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 LIBGL_ALWAYS_SOFTWARE=1
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path="$w/no-system-bus"
+unset DISPLAY WAYLAND_DISPLAY SWAYSOCK
+mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$KITTY_CONFIG_DIRECTORY" "$KITTY_CACHE_DIRECTORY" "$w/cwd1" "$w/cwd2" "$XDG_CONFIG_HOME/zellij"
+chmod 700 "$XDG_RUNTIME_DIR"
+printf 'xwayland disable\noutput HEADLESS-1 mode --custom 1000x800\n' > "$w/sway.conf"
+cat > "$w/fixture.kitty-session" <<EOF
+new_tab Alpha
+cd $w/cwd1
+launch
+new_tab Beta
+cd $w/cwd2
+launch
+EOF
+cat > "$KITTY_CONFIG_DIRECTORY/kitty.conf" <<EOF
+shell $root/bin/kitty-zellij
+startup_session $w/fixture.kitty-session
+shell_integration disabled
+confirm_os_window_close 0
+EOF
+/usr/bin/python3 "$root/DEV/tests/kitty-test-portal.py" >"$w/portal.log" 2>&1 & portal=$!
+/usr/bin/sway -c "$w/sway.conf" >"$w/sway.log" 2>&1 & sw=$!
+kp=""
+trap 'if [[ -S "$ZELLIJ_SOCKET_DIR/contract_version_1/main" ]]; then "$z" kill-session main >/dev/null 2>&1 || true; fi; if [[ -n "$kp" ]]; then kill -TERM "$kp" 2>/dev/null || true; fi; kill -TERM "$sw" "$portal" 2>/dev/null || true' EXIT
+for i in {1..60}; do [[ -S "$XDG_RUNTIME_DIR/wayland-1" ]] && break; sleep .1; done
+export WAYLAND_DISPLAY=wayland-1
+own="$XDG_RUNTIME_DIR/post-apollo-pretty-kitty-checkpoint"
+"$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij" >"$w/kitty.log" 2>&1 & kp=$!
+for i in {1..80}; do [[ -S "$own/kitty.sock" && -s "$own/public-key" ]] && break; sleep .1; done
+sleep .8
+[[ -S "$own/kitty.sock" ]] || { cat "$w/kitty.log"; exit 1; }
+"$z" list-sessions --no-formatting >"$w/zellij-sessions.txt"
+rg -q '^main' "$w/zellij-sessions.txt"
+export KITTY_PUBLIC_KEY=$(cat "$own/public-key")
+# Known correct password cannot read text/inventory or execute other action.
+for action in get-text ls; do
+    if "$k" @ --to "unix:$own/kitty.sock" --password-file "$own/password" --use-password always "$action" >"$w/deny-$action.log" 2>&1; then exit 2; fi
+done
+if "$k" @ --to "unix:$own/kitty.sock" --password-file "$own/password" --use-password always action 'new_tab' >"$w/deny-action.log" 2>&1; then exit 2; fi
+"$owner" save
+saved="$XDG_STATE_HOME/post-apollo-pretty-kitty-checkpoint/saved.kitty-session"
+[[ $(stat -c %a "$saved") == 600 ]]
+[[ $(rg --count '^new_tab ' "$saved") == 2 ]]
+# Only retire the exact private process; a fresh owner namespace simulates
+# a new login without touching the existing private Zellij server.
+kill -TERM "$kp";wait "$kp" || true;kp=""
+mv "$own" "$w/prior-owner"
+# Change the baseline startup fixture before normal no-command launch:
+# the previous two tabs must come from the owner checkpoint, not fixture.
+printf 'new_tab WRONG_STARTUP\nlaunch\n' > "$w/fixture.kitty-session"
+"$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij" >"$w/kitty-resume.log" 2>&1 & kp=$!
+for i in {1..80}; do [[ -S "$own/kitty.sock" && -s "$own/public-key" ]] && break; sleep .1; done
+sleep .8
+"$owner" save
+[[ $(rg --count '^new_tab ' "$saved") == 2 ]]
+rg -q '^new_tab Alpha$' "$saved"; rg -q '^new_tab Beta$' "$saved"
+"$z" list-sessions --no-formatting >"$w/zellij-sessions-resumed.txt"
+rg -q '^main' "$w/zellij-sessions-resumed.txt"
+echo "SCOPED KITTY SAVE/RESUME + ZELLIJ MAIN PASS"

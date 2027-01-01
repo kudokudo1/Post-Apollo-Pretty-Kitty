@@ -1,0 +1,198 @@
+#!/usr/bin/python3
+"""Opt-in Kitty 0.51.1 owner-side session checkpoint, never installs itself."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+
+LIMIT = 2_000_000
+CLASS = "post-apollo-pretty-kitty-checkpoint"
+class Refused(Exception): pass
+
+def own(node, kind):
+    s = node.lstat()
+    if s.st_uid != os.geteuid() or s.st_mode & 0o077 or not kind(s.st_mode):
+        raise Refused("UNSAFE OWNER OR MODE")
+    return s
+
+def private_dir(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    own(path, stat.S_ISDIR)
+    return path
+
+def roots():
+    runtime=os.environ.get("XDG_RUNTIME_DIR","")
+    if not runtime.startswith("/") or runtime=="/":
+        raise Refused("PRIVATE RUNTIME REQUIRED")
+    root=Path(runtime)
+    own(root,stat.S_ISDIR)
+    state=Path(os.environ.get("XDG_STATE_HOME",str(Path.home()/".local/state")))
+    if not state.is_absolute():
+        raise Refused("PRIVATE STATE REQUIRED")
+    return root/CLASS, state/CLASS
+
+def read_private(path, limit=LIMIT):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as f:
+        s=os.fstat(f.fileno())
+        if s.st_uid!=os.geteuid() or s.st_mode&0o077 or not stat.S_ISREG(s.st_mode) or not 0<s.st_size<=limit:
+            raise Refused("UNSAFE CHECKPOINT FILE")
+        data=f.read(limit+1)
+        if len(data)!=s.st_size:
+            raise Refused("CHECKPOINT CHANGED DURING READ")
+        return data
+
+def write_new(path,data):
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"wb") as f:
+        f.write(data);f.flush();os.fsync(f.fileno())
+
+def validate(data):
+    """Only native session layout and default-shell launch metadata.
+    Explicit launch commands, foreground processes, environment, unknown
+    directives, and malformed layout data are refused, never replayed.
+    """
+    if not 0<len(data)<=LIMIT or b"\0" in data:
+        raise Refused("INVALID SESSION")
+    launches=0
+    allowed={"os_window_class","os_window_name","os_window_size","os_window_state",
+             "new_os_window","new_tab","layout","enabled_layouts","set_layout_state",
+             "cd","focus","focus_tab"}
+    for line in data.decode("utf-8").splitlines():
+        if not line.strip():continue
+        name,_,arg=line.partition(" ")
+        if name=="launch":
+            args=shlex.split(arg)
+            if len(args)!=1 or not args[0].startswith("kitty-unserialize-data="):
+                raise Refused("NONDEFAULT LAUNCH REFUSED")
+            info=json.loads(args[0].split("=",1)[1])
+            if not isinstance(info,dict) or set(info)!={"id"} or type(info["id"]) is not int or info["id"]<=0:
+                raise Refused("INVALID NATIVE WINDOW")
+            launches+=1
+        elif name not in allowed:
+            raise Refused("UNRECOGNIZED SESSION DIRECTIVE")
+        elif name in {"os_window_class","os_window_name"} and arg!=CLASS:
+            raise Refused("FOREIGN KITTY WINDOW")
+        elif name=="set_layout_state" and not isinstance(json.loads(arg),dict):
+            raise Refused("INVALID LAYOUT")
+    if not launches:
+        raise Refused("EMPTY SESSION")
+    return launches
+
+def kitty_version(kitty):
+    if not kitty.is_absolute() or not kitty.is_file():
+        raise Refused("EXPLICIT KITTY BINARY REQUIRED")
+    result=subprocess.run([str(kitty),"--version"],capture_output=True,timeout=5,check=True)
+    if not re.match(rb"kitty 0\.51\.1\b",result.stdout):
+        raise Refused("KITTY 0.51.1 REQUIRED FOR QUALIFIED CHECKPOINT")
+
+def target_action(runtime):
+    return "save_as_session --save-only --os-window-geometry "+shlex.quote(str(runtime/"pending.kitty-session"))
+
+def launch(args,runtime,state):
+    kitty=Path(args.kitty).resolve();kitty_version(kitty)
+    config=Path(args.config).resolve()
+    if not config.is_file():raise Refused("EXPLICIT KITTY CONFIG REQUIRED")
+    if runtime.exists():raise Refused("MANAGED RUNTIME ALREADY EXISTS")
+    private_dir(state)
+    saved=state/"saved.kitty-session"
+    resume_data=None
+    if not args.fresh and (args.resume or saved.exists() or saved.is_symlink()):
+        resume_data=read_private(saved);validate(resume_data)
+    private_dir(runtime)
+    secret=secrets.token_hex(32)
+    write_new(runtime/"password",secret.encode()+b"\n")
+    write_new(runtime/"binary",str(kitty).encode()+b"\n")
+    auth=Path(__file__).resolve().with_name("kitty-checkpoint-authorize.py")
+    bootstrap=Path(__file__).resolve().with_name("kitty-checkpoint-shell")
+    shell=Path(args.shell).resolve()
+    if not auth.is_file() or not bootstrap.is_file() or not shell.is_file():
+        raise Refused("MANAGED OWNER PROGRAM MISSING")
+    overlay=(f'allow_remote_control password\n'
+             f'remote_control_password "{secret}" {auth}\n'
+             'restore_session_after_logout no\n'
+             f'shell {bootstrap}\n')
+    write_new(runtime/"owner.conf",overlay.encode())
+    # Kitty 0.51.1's exact effective-config reader includes theme/include
+    # expansion. Refuse competing passwords from any base/include; do not
+    # print config, credential material, or parsed settings.
+    policy=("import sys;from kitty.config import load_config;"
+            "o=load_config(sys.argv[1],sys.argv[2]);"
+            "raise SystemExit(0 if o.allow_remote_control=='password' "
+            "and len(o.remote_control_password)==1 else 1)")
+    subprocess.run([str(kitty),"+runpy",policy,str(config),str(runtime/"owner.conf")],
+                   check=True,capture_output=True,timeout=5)
+    cmd=[str(kitty),"--config",str(config),"--config",str(runtime/"owner.conf"),
+         "--class",CLASS,"--listen-on","unix:"+str(runtime/"kitty.sock")]
+    if resume_data is not None:
+        # Private immutable copy under this launcher's runtime. No transient
+        # unverified source path, arbitrary argv or shell execution.
+        write_new(runtime/"resume.kitty-session",resume_data)
+        cmd += ["--session",str(runtime/"resume.kitty-session")]
+    env=dict(os.environ,PA_KITTY_CHECKPOINT_ACTION=target_action(runtime),
+             PA_KITTY_CHECKPOINT_RUNTIME=str(runtime),PA_KITTY_CHECKPOINT_SHELL=str(shell))
+    os.umask(0o077)
+    os.execve(str(kitty),cmd,env)
+
+def save(args,runtime,state):
+    own(runtime,stat.S_ISDIR);private_dir(state)
+    kitty=Path(read_private(runtime/"binary",4096).decode().strip())
+    kitty_version(kitty)
+    password=runtime/"password";read_private(password,128)
+    endpoint=runtime/"kitty.sock";own(endpoint,stat.S_ISSOCK)
+    pending=runtime/"pending.kitty-session"
+    if pending.exists() or pending.is_symlink():
+        raise Refused("PREVIOUS CHECKPOINT ATTEMPT UNRESOLVED")
+    command=[str(kitty),"@","--to","unix:"+str(endpoint),
+             "--password-file",str(password),"--use-password","always",
+             "action",target_action(runtime)]
+    key=read_private(runtime/"public-key",256).decode("ascii")
+    if not key.isprintable():raise Refused("INVALID PUBLIC KEY")
+    subprocess.run(command,check=True,capture_output=True,timeout=8,
+                   env=dict(os.environ,KITTY_PUBLIC_KEY=key))
+    data=read_private(pending);count=validate(data)
+    # Runtime and state can be separate filesystems. Publish a durable
+    # private file in-state, then atomically replace the prior saved receipt.
+    fd,tmp=tempfile.mkstemp(prefix=".checkpoint-",dir=state)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            f.write(data);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,state/"saved.kitty-session")
+        dfd=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(dfd)
+        finally:os.close(dfd)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+    pending.unlink()
+    print(f"KITTY CHECKPOINT SAVED // {count} WINDOWS")
+
+def main():
+    p=argparse.ArgumentParser()
+    sub=p.add_subparsers(dest="mode",required=True)
+    launch_p=sub.add_parser("launch")
+    launch_p.add_argument("--kitty",required=True)
+    launch_p.add_argument("--config",required=True)
+    launch_p.add_argument("--shell",required=True)
+    choice=launch_p.add_mutually_exclusive_group()
+    choice.add_argument("--resume",action="store_true")
+    choice.add_argument("--fresh",action="store_true")
+    sub.add_parser("save")
+    args=p.parse_args()
+    try:
+        runtime,state=roots()
+        if args.mode=="launch":launch(args,runtime,state)
+        else:save(args,runtime,state)
+    except (Refused,OSError,ValueError,TypeError,KeyError,UnicodeError,subprocess.SubprocessError):
+        # Never echo command metadata, path, password or process output.
+        print("KITTY CHECKPOINT UNAVAILABLE // NO RECEIPT",file=sys.stderr)
+        return 1
+    return 0
+
+if __name__=="__main__":raise SystemExit(main())
