@@ -30,12 +30,21 @@ Use the actual approved binary path, not the illustrative path. The
 first launch is ordinary without a known saved checkpoint. The first
 managed launch in a later login automatically consumes the **last
 validated saved layout** as its startup session; `--fresh` bypasses it
-and `--resume` explicitly requires one. One managed native process is
-admitted per runtime; this is not a migration of all existing Kitty
-windows. If the runtime already exists the launcher refuses rather than
-overwriting a possibly active owner. Existing unmanaged Kitty stays
-available. A stale private runtime requires deliberate administrative
-review, never blind deletion or termination.
+and `--resume` explicitly requires one. One managed native process is admitted per actual Wayland display and
+private runtime. Repeated ordinary launches using the exact same binary,
+base config and default shell open one additional native OS window in
+that process; they do not replay the checkpoint. Explicit --fresh/--resume
+while that process is active are refused rather than replacing it.
+After normal closure, the supervised child is reaped and its exact private
+runtime retired. The next same-login ordinary open is fresh; a changed
+Wayland session resumes the previous verified layout, even if systemd
+keeps the user runtime directory alive. Explicit --resume and selected
+Marks retain their exact precedence. A stale receipt can be retired only
+after the recorded native PID/start time no longer identifies the child,
+with unchanged directory/socket identity and no unexpected files or
+unresolved checkpoint attempt. An older runtime without this receipt,
+failed startup, or foreign state still requires deliberate review.
+Existing unmanaged Kitty stays available; none of its windows migrate.
 
 Before logout or on an explicit owner Save:
 
@@ -57,7 +66,8 @@ password/config and per-instance public encryption key. Kitty is started
 with `allow_remote_control password`, not `yes`. Effective config is
 checked for competing password declarations. The exact authorization
 policy admits only the fixed `save_as_session --save-only
---os-window-geometry` request from the private socket, denies inventory,
+--os-window-geometry` request and argument-free `new_os_window` action
+from the exact private socket, denies inventory,
 terminal text, other actions, and any altered path or foreground-process
 option. This is containment of a local same-UID capability, not a
 security claim against a compromised same-user account.
@@ -126,3 +136,14 @@ selects the old Mark. Ordinary no-command managed launch reopens the
 exact Alpha/Beta artifact, checks it remains byte-identical, and consumes
 only the pending selector. This is not an immediate forced tab restore
 into a running Kitty instance.
+
+## Lifetime verification
+
+The real private native witness opens an additional OS window within the
+same PID/socket receipt, verifies that explicit fresh and foreign session
+requests refuse, closes actual private windows via Sway, and relaunches
+one fresh window in the same login. It also kills only the disposable
+supervisor, proves the native child is still responsive to a normal
+open, closes it, then safely retires the exact stale receipt and relaunches.
+The existing old launcher remains a separate fallback; changing the live
+default and installation are separately authorized operations.

@@ -8,6 +8,9 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import signal
+import time
+from contextlib import contextmanager
 import stat
 import subprocess
 import sys
@@ -156,11 +159,147 @@ def kitty_version(kitty):
 def target_action(runtime):
     return "save_as_session --save-only --os-window-geometry "+shlex.quote(str(runtime/"pending.kitty-session"))
 
+@contextmanager
+def runtime_lock(runtime):
+    lock=runtime.parent/("."+CLASS+".lock")
+    fd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    try:
+        st=os.fstat(fd)
+        if st.st_uid!=os.geteuid() or st.st_mode&0o077 or not stat.S_ISREG(st.st_mode):
+            raise Refused("UNSAFE RUNTIME LOCK")
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def proc_start(pid):
+    if type(pid) is not int or pid<=1:raise Refused("INVALID PROCESS ID")
+    try:
+        raw=Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:return None
+    fields=raw.rsplit(")",1)[1].split()
+    if fields[0]=="Z":return None
+    return fields[19]
+
+
+def inode(st):
+    return [st.st_dev,st.st_ino]
+
+
+def session_identity(runtime):
+    display=os.environ.get("WAYLAND_DISPLAY","")
+    if not display:raise Refused("EXACT WAYLAND DISPLAY REQUIRED")
+    endpoint=Path(display)
+    if not endpoint.is_absolute():endpoint=runtime.parent/endpoint
+    # Wayland's actual socket plus boot/seat ID, rather than assuming
+    # XDG_RUNTIME_DIR vanishes at logout (lingering users may retain it).
+    st=endpoint.lstat()
+    if not stat.S_ISSOCK(st.st_mode) or st.st_uid!=os.geteuid():
+        raise Refused("INVALID WAYLAND DISPLAY IDENTITY")
+    return {"boot":Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "seat":os.environ.get("XDG_SESSION_ID",""),
+            "display":inode(st)}
+
+
+def owner_record(runtime):
+    record=json.loads(read_private(runtime/"owner.json",8192))
+    if (set(record)!={"version","pid","start","boot","binary","config","shell","directory","socket","session"}
+            or record["version"]!=1 or type(record["pid"]) is not int
+            or not isinstance(record["start"],str)
+            or record["boot"]!=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            or inode(own(runtime,stat.S_ISDIR))!=record["directory"]):
+        raise Refused("INVALID RUNTIME OWNER RECEIPT")
+    return record
+
+
+def active_owner(runtime,record):
+    start=proc_start(record["pid"])
+    if start!=record["start"]:return False
+    try:
+        exe=Path(f"/proc/{record['pid']}/exe").resolve(strict=True)
+    except FileNotFoundError:
+        if proc_start(record["pid"])!=start:return False
+        raise
+    if exe!=Path(record["binary"]):raise Refused("PROCESS IDENTITY MISMATCH")
+    if inode(own(runtime/"kitty.sock",stat.S_ISSOCK))!=record["socket"]:
+        raise Refused("SOCKET IDENTITY MISMATCH")
+    return True
+
+
+def retire(runtime,record):
+    # Only an exact retired owner and allow-listed private files. Never rmtree
+    # or follow links; unexpected state remains intact for deliberate review.
+    if owner_record(runtime)!=record or active_owner(runtime,record):
+        raise Refused("RUNTIME STILL ACTIVE OR CHANGED")
+    known={"password","binary","owner.conf","public-key","resume.kitty-session",
+           "pending.kitty-session","owner.json"}
+    paths=list(runtime.iterdir())
+    for path in paths:
+        if path.name=="kitty.sock":
+            if inode(own(path,stat.S_ISSOCK))!=record["socket"]:
+                raise Refused("STALE SOCKET IDENTITY CHANGED")
+        elif path.name in known:
+            own(path,stat.S_ISREG)
+        else:raise Refused("UNRECOGNIZED RUNTIME ENTRY")
+    # Retain an ambiguous remote Save attempt rather than discarding it.
+    if (runtime/"pending.kitty-session").exists():
+        raise Refused("PREVIOUS CHECKPOINT ATTEMPT UNRESOLVED")
+    for path in paths:
+        if path.name!="owner.json":path.unlink()
+    (runtime/"owner.json").unlink()
+    runtime.rmdir()
+
+
+def remote_action(runtime,kitty,action):
+    password=runtime/"password";read_private(password,128)
+    endpoint=runtime/"kitty.sock";own(endpoint,stat.S_ISSOCK)
+    key=read_private(runtime/"public-key",256).decode("ascii")
+    if not key.isprintable():raise Refused("INVALID PUBLIC KEY")
+    command=[str(kitty),"@","--to","unix:"+str(endpoint),
+             "--password-file",str(password),"--use-password","always","action",action]
+    subprocess.run(command,check=True,capture_output=True,timeout=8,
+                   env=dict(os.environ,KITTY_PUBLIC_KEY=key))
+
+
 def launch(args,runtime,state):
     kitty=Path(args.kitty).resolve();kitty_version(kitty)
     config=Path(args.config).resolve()
-    if not config.is_file():raise Refused("EXPLICIT KITTY CONFIG REQUIRED")
-    if runtime.exists():raise Refused("MANAGED RUNTIME ALREADY EXISTS")
+    shell=Path(args.shell).resolve()
+    if not config.is_file() or not shell.is_file():raise Refused("EXPLICIT BASE CONFIG AND SHELL REQUIRED")
+    child=None;record=None
+    # A lock covers receipt validation, startup readiness and remote open.
+    # It is deliberately released while the exact child lives.
+    with runtime_lock(runtime):
+        if runtime.exists():
+            record=owner_record(runtime)
+            if active_owner(runtime,record):
+                if args.fresh or args.resume:raise Refused("MANAGED OWNER ALREADY ACTIVE")
+                if session_identity(runtime)!=record["session"]:
+                    raise Refused("MANAGED OWNER IS ON ANOTHER DISPLAY")
+                if (str(kitty),str(config),str(shell))!=(record["binary"],record["config"],record["shell"]):
+                    raise Refused("MANAGED LAUNCH CONFIGURATION MISMATCH")
+                remote_action(runtime,kitty,"new_os_window")
+                print("KITTY MANAGED WINDOW OPENED")
+                return
+            retire(runtime,record)
+            record=None
+        child,record=start_child(args,runtime,state,kitty,config,shell)
+    try:
+        # Preserve ordinary termination semantics and wait on this exact child.
+        def forward(sig,_frame):
+            if child.poll() is None:child.send_signal(sig)
+        signal.signal(signal.SIGTERM,forward)
+        signal.signal(signal.SIGINT,forward)
+        status=child.wait()
+    finally:
+        if child.poll() is not None:
+            with runtime_lock(runtime):
+                if runtime.exists() and owner_record(runtime)==record:retire(runtime,record)
+    return status if status>=0 else 128-status
+
+
+def start_child(args,runtime,state,kitty,config,shell):
     private_dir(state)
     saved=state/"saved.kitty-session"
     resume_data=None;selected_mark=""
@@ -170,7 +309,12 @@ def launch(args,runtime,state):
         selected=mark_path(state,selected_mark)
         own(selected.parent,stat.S_ISDIR)
         resume_data=read_private(selected);validate(resume_data)
-    elif not args.fresh and (args.resume or saved.exists() or saved.is_symlink()):
+    first_launch=runtime.parent/("."+CLASS+".started")
+    current_session=session_identity(runtime)
+    prior_session=None
+    if first_launch.exists() or first_launch.is_symlink():
+        prior_session=json.loads(read_private(first_launch,2048))
+    if not selected_mark and not args.fresh and (args.resume or (prior_session!=current_session and (saved.exists() or saved.is_symlink()))):
         resume_data=read_private(saved);validate(resume_data)
     private_dir(runtime)
     secret=secrets.token_hex(32)
@@ -206,10 +350,47 @@ def launch(args,runtime,state):
              PA_KITTY_CHECKPOINT_RUNTIME=str(runtime),PA_KITTY_CHECKPOINT_SHELL=str(shell),
              PA_KITTY_CHECKPOINT_STATE=str(state),PA_KITTY_CHECKPOINT_SELECTED_MARK=selected_mark)
     os.umask(0o077)
-    os.execve(str(kitty),cmd,env)
+    child=subprocess.Popen(cmd,env=env)
+    # Readiness is not just pid existence: require same exact native child,
+    # private socket and native shell public-key receipt.
+    try:
+        start=proc_start(child.pid)
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline and child.poll() is None:
+            try:
+                sock=own(runtime/"kitty.sock",stat.S_ISSOCK)
+                if own(runtime/"public-key",stat.S_ISREG).st_size==0:
+                    time.sleep(.05);continue
+                read_private(runtime/"public-key",256)
+                if proc_start(child.pid)!=start or not start:
+                    raise Refused("NATIVE CHILD CHANGED DURING START")
+                if Path(f"/proc/{child.pid}/exe").resolve(strict=True)!=kitty:
+                    raise Refused("NATIVE CHILD BINARY MISMATCH")
+                record={"version":1,"pid":child.pid,"start":start,
+                        "boot":Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                        "binary":str(kitty),"config":str(config),"shell":str(shell),
+                        "directory":inode(own(runtime,stat.S_ISDIR)),"socket":inode(sock),
+                        "session":current_session}
+                write_new(runtime/"owner.json",json.dumps(record).encode())
+                if prior_session!=current_session:atomic_private(first_launch,json.dumps(current_session).encode())
+                return child,record
+            except FileNotFoundError:
+                time.sleep(.05)
+    except (OSError,ValueError,Refused,IndexError):
+        pass
+    # Startup not admitted. Only terminate/wait on the child we actually
+    # created, preserving the incomplete private runtime for review.
+    if child.poll() is None:
+        child.terminate()
+        try:child.wait(timeout=3)
+        except subprocess.TimeoutExpired:pass
+    raise Refused("NATIVE OWNER STARTUP UNAVAILABLE")
 
 def save(args,runtime,state):
-    own(runtime,stat.S_ISDIR);private_dir(state)
+    record=owner_record(runtime)
+    if not active_owner(runtime,record):raise Refused("MANAGED OWNER RETIRED")
+    if session_identity(runtime)!=record["session"]:raise Refused("MANAGED OWNER IS ON ANOTHER DISPLAY")
+    private_dir(state)
     kitty=Path(read_private(runtime/"binary",4096).decode().strip())
     kitty_version(kitty)
     password=runtime/"password";read_private(password,128)
@@ -223,13 +404,7 @@ def save(args,runtime,state):
     pending=runtime/"pending.kitty-session"
     if pending.exists() or pending.is_symlink():
         raise Refused("PREVIOUS CHECKPOINT ATTEMPT UNRESOLVED")
-    command=[str(kitty),"@","--to","unix:"+str(endpoint),
-             "--password-file",str(password),"--use-password","always",
-             "action",target_action(runtime)]
-    key=read_private(runtime/"public-key",256).decode("ascii")
-    if not key.isprintable():raise Refused("INVALID PUBLIC KEY")
-    subprocess.run(command,check=True,capture_output=True,timeout=8,
-                   env=dict(os.environ,KITTY_PUBLIC_KEY=key))
+    remote_action(runtime,kitty,target_action(runtime))
     data=read_private(pending);count=validate(data)
     # Runtime and state can be separate filesystems. Publish a durable
     # private file in-state, then atomically replace the prior saved receipt.
@@ -257,10 +432,11 @@ def main():
     args=p.parse_args()
     try:
         runtime,state=roots()
-        if args.mode=="launch":launch(args,runtime,state)
+        if args.mode=="launch":return launch(args,runtime,state)
         elif args.mode=="select":return select_mark(args,state)
-        else:save(args,runtime,state)
-    except (Refused,OSError,ValueError,TypeError,KeyError,UnicodeError,subprocess.SubprocessError):
+        else:
+            with runtime_lock(runtime):save(args,runtime,state)
+    except (Refused,OSError,ValueError,TypeError,KeyError,IndexError,UnicodeError,subprocess.SubprocessError):
         # Never echo command metadata, path, password or process output.
         print("KITTY CHECKPOINT UNAVAILABLE // NO RECEIPT",file=sys.stderr)
         return 1

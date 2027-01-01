@@ -22,10 +22,12 @@ class Contract(unittest.TestCase):
         with patch.dict(os.environ,{"PA_KITTY_CHECKPOINT_ACTION":action}):
             good={"cmd":"action","payload":{"action":action}}
             self.assertTrue(policy.is_cmd_allowed(good,None,True,{}))
+            self.assertTrue(policy.is_cmd_allowed({"cmd":"action","payload":{"action":"new_os_window"}},None,True,{}))
             for bad in (
                 {"cmd":"get-text","payload":{}},
                 {"cmd":"ls","payload":{}},
                 {"cmd":"action","payload":{"action":"new_tab"}},
+                {"cmd":"action","payload":{"action":"new_os_window /usr/bin/false"}},
                 {"cmd":"action","payload":{"action":action,"match_window":"all"}},
                 {"cmd":"action","payload":{"action":action.replace("private","other")}},
                 {"cmd":"action","payload":{"action":action+" --use-foreground-process"}},

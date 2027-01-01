@@ -47,7 +47,7 @@ for i in {1..60}; do [[ -S "$XDG_RUNTIME_DIR/wayland-1" ]] && break; sleep .1; d
 export WAYLAND_DISPLAY=wayland-1
 own="$XDG_RUNTIME_DIR/post-apollo-pretty-kitty-checkpoint"
 "$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij" >"$w/kitty.log" 2>&1 & kp=$!
-for i in {1..80}; do [[ -S "$own/kitty.sock" && -s "$own/public-key" ]] && break; sleep .1; done
+for i in {1..80}; do [[ -s "$own/owner.json" ]] && break; sleep .1; done
 sleep .8
 [[ -S "$own/kitty.sock" ]] || { cat "$w/kitty.log"; exit 1; }
 "$z" list-sessions --no-formatting >"$w/zellij-sessions.txt"
@@ -71,23 +71,23 @@ saved="$XDG_STATE_HOME/post-apollo-pretty-kitty-checkpoint/saved.kitty-session"
 # Only retire the exact private process; a fresh owner namespace simulates
 # a new login without touching the existing private Zellij server.
 kill -TERM "$kp";wait "$kp" || true;kp=""
-mv "$own" "$w/prior-owner"
+[[ ! -e "$own" ]]
 # A different actual native fresh layout becomes the latest ordinary
 # checkpoint. The marked Alpha/Beta layout must remain immutable.
 printf 'new_tab DIFFERENT_LATEST\nlaunch\n' > "$w/fixture.kitty-session"
 "$owner" launch --fresh --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij" >"$w/kitty-latest.log" 2>&1 & kp=$!
-for i in {1..80}; do [[ -S "$own/kitty.sock" && -s "$own/public-key" ]] && break; sleep .1; done
+for i in {1..80}; do [[ -s "$own/owner.json" ]] && break; sleep .1; done
 sleep .8
 "$owner" save
 rg -q '^new_tab DIFFERENT_LATEST$' "$saved"
 [[ $(sha256sum "$marked" | cut -d' ' -f1) == "$mark_hash" ]]
 "$owner" select --mark "$mark"
 kill -TERM "$kp";wait "$kp" || true;kp=""
-mv "$own" "$w/latest-owner"
+[[ ! -e "$own" ]]
 # Ordinary no-command managed launch selects the marked artifact rather
 # than the different latest checkpoint or startup fixture.
 "$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij" >"$w/kitty-resume.log" 2>&1 & kp=$!
-for i in {1..80}; do [[ -S "$own/kitty.sock" && -s "$own/public-key" ]] && break; sleep .1; done
+for i in {1..80}; do [[ -s "$own/owner.json" ]] && break; sleep .1; done
 sleep .8
 "$owner" save
 [[ $(rg --count '^new_tab ' "$saved") == 2 ]]
@@ -96,4 +96,49 @@ rg -q '^new_tab Alpha$' "$saved"; rg -q '^new_tab Beta$' "$saved"
 [[ ! -e "$XDG_STATE_HOME/post-apollo-pretty-kitty-checkpoint/next-mark" ]]
 "$z" list-sessions --no-formatting >"$w/zellij-sessions-resumed.txt"
 rg -q '^main' "$w/zellij-sessions-resumed.txt"
-echo "SCOPED KITTY SAVE/RESUME + ZELLIJ MAIN PASS"
+# Repeat ordinary launch into the same exact native owner. No fresh
+# session or implicit Mark replay; one additional genuine OS window.
+receipt_before=$(cat "$own/owner.json")
+"$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij"
+sleep .8
+[[ "$(cat "$own/owner.json")" == "$receipt_before" ]]
+if "$owner" launch --fresh --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij"; then exit 4; fi
+if XDG_SESSION_ID=foreign "$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij"; then exit 4; fi
+if KITTY_PUBLIC_KEY=$(cat "$own/public-key") "$k" @ --to "unix:$own/kitty.sock" --password-file "$own/password" --use-password always action 'new_os_window /usr/bin/false' >"$w/deny-window-command.log" 2>&1; then exit 4; fi
+"$owner" save
+[[ $(rg --count '^launch ' "$saved") == 3 ]]
+[[ $(rg --count '^new_os_window' "$saved") == 1 ]]
+# Actual ordinary close of all exact private native OS windows using the
+# compositor fixture, not a live user terminal or unrestricted Kitty RPC.
+export SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'sway-ipc.*.sock' -print -quit)
+for i in {1..3}; do /usr/bin/swaymsg '[app_id="post-apollo-pretty-kitty-checkpoint"] kill' >/dev/null; done
+for i in {1..80}; do [[ ! -e "$own" ]] && break; sleep .1; done
+[[ ! -e "$own" ]];wait "$kp" || true;kp=""
+# Same login normal relaunch must not replay the old three-window checkpoint.
+"$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij" >"$w/kitty-repeat.log" 2>&1 & kp=$!
+for i in {1..80}; do [[ -s "$own/owner.json" ]] && break; sleep .1; done
+sleep .8
+"$owner" save
+[[ $(rg --count '^launch ' "$saved") == 1 ]]
+# Simulate exact private supervisor crash while native Kitty survives.
+# Same-owner open still works; once the exact child retires the next
+# launch can clean the receipt without touching arbitrary files.
+native_pid=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$own/owner.json")
+kill -KILL "$kp";wait "$kp" || true;kp=""
+kill -0 "$native_pid"
+"$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij"
+sleep .8
+"$owner" save
+[[ $(rg --count '^launch ' "$saved") == 2 ]]
+/usr/bin/swaymsg '[app_id="post-apollo-pretty-kitty-checkpoint"] kill' >/dev/null
+for i in {1..80}; do
+    if [[ ! -e /proc/$native_pid/stat ]] || [[ $(awk '{print $3}' /proc/$native_pid/stat 2>/dev/null) == Z ]]; then break; fi
+    sleep .1
+done
+[[ -s "$own/owner.json" ]]
+"$owner" launch --kitty "$k" --config "$KITTY_CONFIG_DIRECTORY/kitty.conf" --shell "$root/bin/kitty-zellij" >"$w/kitty-stale-relaunch.log" 2>&1 & kp=$!
+for i in {1..80}; do [[ -s "$own/owner.json" ]] && [[ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$own/owner.json")" != "$native_pid" ]] && break; sleep .1; done
+sleep .8
+"$owner" save
+[[ $(rg --count '^launch ' "$saved") == 1 ]]
+echo "SCOPED KITTY SAVE/RESUME + SAME-OWNER REPEATED OPEN/CLOSE + STALE RECEIPT + ZELLIJ MAIN PASS"
